@@ -39,6 +39,7 @@ struct ExportOptions<'a> {
     is_scene: bool,
     size: usize,
     view: &'a str,
+    handed: sculta_core::Handedness,
 }
 
 struct ToolCallResult {
@@ -147,7 +148,8 @@ fn tools_schema() -> Value {
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer", "description": "PNG px." },
-                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
+                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" },
+                    "handed": { "type": "string", "enum": ["right", "left"], "description": "left: left-handed Y-up .obj/.stl/.glb (Direct3D)." }
                 }
             }
         }
@@ -263,7 +265,11 @@ fn export_options<'a>(args: &'a Value, paths: &[String]) -> Result<ExportOptions
             return Err("ERR: 'view' must name a preview angle: quad, front, back, right, left, top, or iso".into());
         }
     }
-    Ok(ExportOptions { part, is_scene, size: size as usize, view })
+    let handed = match opt_arg(args, "handed", "a string", Value::as_str)? {
+        Some(h) => sculta_core::Handedness::parse(h).map_err(|e| format!("ERR: 'handed': {e}"))?,
+        None => sculta_core::Handedness::default(),
+    };
+    Ok(ExportOptions { part, is_scene, size: size as usize, view, handed })
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -442,10 +448,14 @@ fn export_paths(
     mut lines: Vec<String>,
 ) -> Result<ToolOk, String> {
     let after_eval = !lines.is_empty();
-    let ExportOptions { part, is_scene, size, view } = options;
+    let ExportOptions { part, is_scene, size, view, handed } = options;
     let mut pngs = Vec::new();
     for p in paths {
-        match export_single_path(scene, p, part, is_scene, size, view) {
+        // The option belongs to this call: the session's scene goes back to what it had.
+        let session_handed = std::mem::replace(&mut scene.handed, handed);
+        let exported = export_single_path(scene, p, part, is_scene, size, view);
+        scene.handed = session_handed;
+        match exported {
             Ok((msg, maybe_png)) => {
                 lines.push(msg);
                 if let Some(bytes) = maybe_png {
@@ -464,6 +474,22 @@ fn export_paths(
             }
         }
     }
+    if handed == sculta_core::Handedness::Left {
+        let untouched: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| {
+                let ext = Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("");
+                !sculta_core::Handedness::applies_to(ext) && !ext.eq_ignore_ascii_case("png")
+            })
+            .collect();
+        if !untouched.is_empty() {
+            lines.push(format!(
+                "NOTE: handed=left applies to .obj, .stl and .glb; written right-handed: {}",
+                untouched.join(", ")
+            ));
+        }
+    }
     if let Some(note) = multi_part_single_export_note(scene, part, is_scene) {
         lines.push(note);
     }
@@ -478,7 +504,7 @@ const TOOL_ARGUMENTS: &[(&str, &[&str])] = &[
     ("eval", &["code", "out", "part", "scene", "size", "strict", "view"]),
     ("inspect", &["lint", "part", "topic"]),
     ("tx", &["action", "tag"]),
-    ("export", &["part", "path", "paths", "scene", "size", "view"]),
+    ("export", &["handed", "part", "path", "paths", "scene", "size", "view"]),
 ];
 
 /// Refuse an argument the tool does not declare, so a typo (`stirct`) or an option the tool
@@ -1173,7 +1199,7 @@ mod tests {
         assert!(r.is_error, "{}", r.text);
         assert_eq!(
             r.text,
-            "ERR: export: unknown argument 'camera' (valid: part, path, paths, scene, size, view)"
+            "ERR: export: unknown argument 'camera' (valid: handed, part, path, paths, scene, size, view)"
         );
         assert!(!cam.exists());
 
@@ -1206,7 +1232,7 @@ mod tests {
         let png = tmp.join("all.png");
         for (tool, args) in [
             ("eval", json!({ "code": "d = box(1, 1, 1, at=(3, 0, 0))", "strict": true, "out": [png], "part": "d", "scene": false, "size": 64, "view": "iso" })),
-            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top" })),
+            ("export", json!({ "path": png, "paths": [png], "part": "d", "scene": false, "size": 64, "view": "top", "handed": "right" })),
             ("inspect", json!({ "part": "d", "lint": false })),
             ("inspect", json!({ "topic": "uv" })),
             ("tx", json!({ "action": "checkpoint", "tag": "t" })),
@@ -2004,5 +2030,68 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         let mut r = reader(b"0123456789", 4);
         assert!(matches!(read(&mut r, 8), Frame::TooLong));
         assert!(matches!(read(&mut r, 8), Frame::Eof));
+    }
+
+    #[test]
+    fn export_handed_left_mirrors_one_call_and_leaves_the_session_right_handed() {
+        let tmp = std::env::temp_dir().join(format!("sculta-mcp-handed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("temp dir");
+        let mut scene = Scene::new();
+        let r = handle_tool_call(&mut scene, "eval", &json!({ "code": "plate = box(4, 2, 1, z0=0)" }));
+        assert!(!r.is_error, "{}", r.text);
+
+        // (min, max) of the `v` lines of an OBJ file.
+        let bbox = |path: &std::path::Path| -> ([f64; 3], [f64; 3]) {
+            let text = std::fs::read_to_string(path).expect("exported obj");
+            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for line in text.lines().filter(|l| l.starts_with("v ")) {
+                for (k, t) in line.split_whitespace().skip(1).enumerate() {
+                    let x: f64 = t.parse().expect("coordinate");
+                    lo[k] = lo[k].min(x);
+                    hi[k] = hi[k].max(x);
+                }
+            }
+            (lo, hi)
+        };
+        let glb_extras = |path: &std::path::Path| -> Value {
+            let glb = std::fs::read(path).expect("exported glb");
+            let len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+            serde_json::from_slice::<Value>(&glb[20..20 + len]).expect("glTF JSON")["asset"]["extras"].clone()
+        };
+
+        let (left_obj, left_glb, step) = (tmp.join("left.obj"), tmp.join("left.glb"), tmp.join("left.step"));
+        let r = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "paths": [left_obj, left_glb, step], "handed": "left" }),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        assert!(r.text.contains("NOTE: handed=left applies to .obj, .stl and .glb"), "{}", r.text);
+        assert!(r.text.contains("left.step"), "{}", r.text);
+        // Up is +Y: the 1-unit thickness moves from Z to Y.
+        assert_eq!(bbox(&left_obj), ([-2.0, 0.0, -1.0], [2.0, 1.0, 1.0]));
+        assert_eq!(glb_extras(&left_glb)["sculta_handedness"], "left");
+
+        // The next call without the option is right-handed again.
+        let (right_obj, right_glb) = (tmp.join("right.obj"), tmp.join("right.glb"));
+        let r = handle_tool_call(&mut scene, "export", &json!({ "paths": [right_obj, right_glb] }));
+        assert!(!r.is_error, "{}", r.text);
+        assert!(!r.text.contains("NOTE: handed"), "{}", r.text);
+        assert_eq!(bbox(&right_obj), ([-2.0, -1.0, 0.0], [2.0, 1.0, 1.0]));
+        assert!(glb_extras(&right_glb).get("sculta_handedness").is_none());
+        assert_eq!(scene.handed, sculta_core::Handedness::Right);
+
+        for (args, expected) in [
+            (json!({ "path": left_obj, "handed": "sideways" }), "ERR: 'handed': unknown handedness 'sideways' (expected right|left)"),
+            (json!({ "path": left_obj, "handed": true }), "ERR: 'handed' must be a string, got true"),
+        ] {
+            let r = handle_tool_call(&mut scene, "export", &args);
+            assert!(r.is_error && r.text == expected, "{}", r.text);
+        }
+        let schema = tools_schema();
+        let export = schema.as_array().unwrap().iter().find(|t| t["name"] == "export").unwrap();
+        assert_eq!(export["inputSchema"]["properties"]["handed"]["enum"], json!(["right", "left"]));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

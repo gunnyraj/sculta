@@ -25,7 +25,7 @@ fn write_stdout_line(line: &str) -> bool {
     }
 }
 
-const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG]";
+const SCRIPT_OPTIONS: &str = "[--dialect|-d pipe|compact] [--unit|-u UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir|--fs-root DIR] [--json] [--critique] [--profile general|mechanical|print] [--raw-box] [--contact-tolerance LEN] [--report-disjoint] [--scene] [--pivot origin|center|base] [--smooth DEG] [--handed right|left]";
 const PREVIEW_OPTIONS: &str = "[--size PX] [--view quad|front|back|right|left|top|iso]";
 
 fn command_usage(cmd: &str) -> Option<String> {
@@ -77,6 +77,8 @@ fn print_help() {
            --json                Emit machine-readable JSON observation to stdout\n\
            --pivot MODE          glTF node origin for every part: origin|center|base (default: origin)\n\
            --smooth DEG          Default auto-smooth angle for parts that never call smooth()/flat() (0 = flat)\n\
+           --handed right|left   Coordinate system of .obj/.stl/.glb output (default: right). left writes\n\
+                                 left-handed Y-up with clockwise front faces, for Direct3D.\n\
          \n\
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
@@ -343,6 +345,7 @@ fn main() {
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
     let mut export_settings = sculta_core::ExportSettings::default();
+    let mut handed = sculta_core::Handedness::default();
     let mut strict = true;
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
@@ -545,6 +548,17 @@ fn main() {
                 });
                 i += 2;
             }
+            "--handed" => {
+                let Some(value) = option_value(&args, i) else {
+                    eprintln!("ERR: --handed requires value (right|left)");
+                    process::exit(2);
+                };
+                handed = sculta_core::Handedness::parse(value).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
             "--smooth" => {
                 let deg = args.get(i + 1).and_then(|v| v.parse::<f64>().ok()).filter(|d| d.is_finite() && *d >= 0.0);
                 let Some(deg) = deg else {
@@ -613,6 +627,7 @@ fn main() {
     scene.fs_import_root = fs_import_root;
     // Script statements `pivot(...)` / `smooth(...)` override these command-line defaults.
     scene.export_settings = export_settings;
+    scene.handed = handed;
     if let Some(u) = unit {
         scene.unit = u;
     }
@@ -658,6 +673,17 @@ fn main() {
                     }
                     if let Err(err) = sculta_core::export::validate_export_path(out, export_scene) {
                         fail_output(format!("{}: {err}", out.display()));
+                    }
+                }
+            }
+            if handed == sculta_core::Handedness::Left {
+                for out in &out_paths {
+                    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if !sculta_core::Handedness::applies_to(ext) && !ext.eq_ignore_ascii_case("png") {
+                        eprintln!(
+                            "NOTE: --handed left applies to .obj, .stl and .glb; '{}' is written right-handed.",
+                            out.display()
+                        );
                     }
                 }
             }

@@ -210,6 +210,9 @@ pub struct Scene {
     pub unit: Unit,
     /// glTF export defaults (pivot, auto-smooth), set by `pivot(...)` / `smooth(...)` statements or CLI flags.
     pub export_settings: ExportSettings,
+    /// Coordinate system of `.obj`, `.stl` and `.glb` exports (`--handed left` for Direct3D).
+    /// An output option, not model state: checkpoints and undo leave it alone.
+    pub handed: crate::handed::Handedness,
     pub strict_manifold: bool,
     // Conservative scene-wide provenance, restored with undo and checkpoints.
     boolean_approximate: bool,
@@ -259,6 +262,7 @@ impl Scene {
             last_exported_rev: u64::MAX,
             unit: Unit::default(),
             export_settings: ExportSettings::default(),
+            handed: crate::handed::Handedness::default(),
             strict_manifold: false,
             boolean_approximate: false,
             allow_fs_import: true,
@@ -813,11 +817,12 @@ impl Scene {
     pub fn export_mesh_bytes(&self, mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
         self.require_unperturbed_session().map_err(|e| e.to_string())?;
         let bytes = crate::export_opts::export_mesh_bytes_opts(mesh, ext, &self.glb_options(true))?;
-        if ext.trim_start_matches('.').eq_ignore_ascii_case("glb") {
-            self.mark_approximate_glb(bytes)
+        let bytes = if ext.trim_start_matches('.').eq_ignore_ascii_case("glb") {
+            self.mark_approximate_glb(bytes)?
         } else {
-            Ok(bytes)
-        }
+            bytes
+        };
+        self.handed.apply(ext, bytes)
     }
 
     // The flag belongs to the scene history. Attaching it to a node would
@@ -872,6 +877,7 @@ impl Scene {
             let mesh = self.get_part(name)?;
             return write_glb_bytes_opts_named(mesh, &self.glb_options(true), name)
                 .and_then(|bytes| self.mark_approximate_glb(bytes))
+                .and_then(|bytes| self.handed.apply("glb", bytes))
                 .map_err(SceneError::OpFailed);
         }
         let mesh = self.merged_scene_mesh()?;
@@ -1049,6 +1055,11 @@ impl Scene {
     /// Export ALL named scene parts and lightweight instances to in-memory bytes by extension
     /// (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `png`, `svg`).
     pub fn export_scene_bytes(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
+        let bytes = self.export_scene_bytes_right_handed(ext)?;
+        self.handed.apply(ext, bytes).map_err(SceneError::OpFailed)
+    }
+
+    fn export_scene_bytes_right_handed(&self, ext: &str) -> Result<Vec<u8>, SceneError> {
         self.require_unperturbed_session()?;
         match ext.trim_start_matches('.').to_lowercase().as_str() {
             "glb" => self.export_scene_glb_bytes(true),
@@ -2242,6 +2253,14 @@ impl Scene {
         self.merged_scene_mesh()
     }
 
+    /// The lower-case extension of `path` when this export has to be mirrored to left-handed.
+    fn left_handed_ext(&self, path: &Path) -> Option<String> {
+        let ext = path.extension()?.to_str()?.to_lowercase();
+        (self.handed == crate::handed::Handedness::Left
+            && crate::handed::Handedness::applies_to(&ext))
+        .then_some(ext)
+    }
+
     pub fn export(
         &self,
         path: &Path,
@@ -2257,6 +2276,12 @@ impl Scene {
                 let bytes = self.export_part_glb_bytes(Some(p))?;
                 std::fs::write(path, bytes)
                     .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
+            } else if let Some(ext) = self.left_handed_ext(path) {
+                let bytes = crate::export::export_mesh_bytes_with_unit(&entry.mesh, &ext, self.unit)
+                    .and_then(|bytes| self.handed.apply(&ext, bytes))
+                    .map_err(SceneError::OpFailed)?;
+                std::fs::write(path, bytes)
+                    .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
             } else {
                 export_mesh_with_options_named(&entry.mesh, path, &self.glb_options(true), p)
                     .map_err(SceneError::OpFailed)?;
@@ -2264,8 +2289,16 @@ impl Scene {
             return Ok(entry.inv.clone());
         }
         let mesh = self.merged_scene_mesh()?;
-        export_mesh_with_options(&mesh, path, &self.glb_options(true))
-            .map_err(SceneError::OpFailed)?;
+        if let Some(ext) = self.left_handed_ext(path) {
+            let bytes = crate::export_opts::export_mesh_bytes_opts(&mesh, &ext, &self.glb_options(true))
+                .and_then(|bytes| self.handed.apply(&ext, bytes))
+                .map_err(SceneError::OpFailed)?;
+            std::fs::write(path, bytes)
+                .map_err(|e| SceneError::OpFailed(format!("create {}: {e}", path.display())))?;
+        } else {
+            export_mesh_with_options(&mesh, path, &self.glb_options(true))
+                .map_err(SceneError::OpFailed)?;
+        }
         Ok(MeshInvariants::compute(&mesh))
     }
 

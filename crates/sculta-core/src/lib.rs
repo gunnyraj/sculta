@@ -21,6 +21,7 @@ pub mod export;
 pub mod export_opts;
 pub mod features;
 pub mod fs_roots;
+pub mod handed;
 pub mod import;
 pub mod instancing;
 pub mod invariants;
@@ -41,6 +42,7 @@ pub mod uv_policy;
 
 pub use analytic::{AnalyticSurface, SurfaceRef, MIN_ANALYTIC_CURVED_SEGS};
 pub use export_opts::{ExportSettings, GlbOptions};
+pub use handed::Handedness;
 pub use features::{CylindricalFeature, MeshFeatures, PlanarRegion, WallThicknessReport};
 pub use invariants::{LintFinding, LintOptions, LintProfile, LintReport, LintSeverity, MeshInvariants};
 pub use mesh::{DecalAnchor, Face, LineageId, Material, Pivot, PolyMesh, Tag, TangentMode, Texture};

@@ -1766,19 +1766,88 @@ fn write_named_glb(
     w.flush().map_err(|e| e.to_string())
 }
 
-pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20);
-    writeln!(out, "# Exported by sculta-core 0.4").map_err(|e| e.to_string())?;
+/// Running `v` / `vt` / `vn` counts of an OBJ file: its indices are global, across objects.
+#[derive(Default)]
+struct ObjOffsets {
+    v: usize,
+    vt: usize,
+    vn: usize,
+}
+
+/// Write one mesh's `v`, `vt`, `vn` and `f` lines in model coordinates (right-handed, Z-up).
+///
+/// Every corner gets a normal (`vn`): the auto-smoothed corner normal the glTF writer uses, so
+/// flat parts get one per face and smooth parts one per vertex. A face with UVs (after `unwrap()`)
+/// also gets `vt`, V-up as the OBJ format defines it, and is written `v/vt/vn`; a face without
+/// UVs is written `v//vn`. Equal `vt` / `vn` lines are shared.
+fn write_obj_part(out: &mut Vec<u8>, mesh: &PolyMesh, off: &mut ObjOffsets) -> Result<(), String> {
+    use std::collections::HashMap;
+    fn intern(
+        line: String,
+        seen: &mut HashMap<String, usize>,
+        lines: &mut Vec<String>,
+    ) -> usize {
+        if let Some(&i) = seen.get(&line) {
+            return i;
+        }
+        let i = lines.len();
+        seen.insert(line.clone(), i);
+        lines.push(line);
+        i
+    }
+    let finite = |x: f32| if x.is_finite() { x } else { 0.0 };
+
     for v in &mesh.verts {
         writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
     }
-    for face in &mesh.faces {
-        write!(out, "f").map_err(|e| e.to_string())?;
-        for &vi in &face.verts {
-            write!(out, " {}", vi + 1).map_err(|e| e.to_string())?;
+    let (corner_normals, corner_offsets) = mesh.compute_corner_normals_flat();
+    let (mut vt_seen, mut vt_lines) = (HashMap::new(), Vec::new());
+    let (mut vn_seen, mut vn_lines) = (HashMap::new(), Vec::new());
+    let mut faces = String::with_capacity(mesh.faces.len() * 32);
+    for (fi, face) in mesh.faces.iter().enumerate() {
+        let has_uvs = !face.uvs.is_empty() && face.uvs.len() == face.verts.len();
+        let face_n = mesh.face_normal(fi);
+        faces.push('f');
+        for (ci, &vi) in face.verts.iter().enumerate() {
+            let mut n = corner_normals[corner_offsets[fi] + ci];
+            if !(n.len_sq() > 1e-18 && n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) {
+                n = if face_n.len_sq() > 1e-18 { face_n } else { Vec3::Z };
+            }
+            let n = n.normalized();
+            // `+ 0.0` turns a negative zero into zero, so the text has no "-0.000000".
+            let vn = intern(
+                format!("vn {:.6} {:.6} {:.6}", n.x + 0.0, n.y + 0.0, n.z + 0.0),
+                &mut vn_seen,
+                &mut vn_lines,
+            );
+            if has_uvs {
+                let uv = face.uvs[ci];
+                let vt = intern(
+                    format!("vt {:.6} {:.6}", finite(uv[0]) + 0.0, finite(uv[1]) + 0.0),
+                    &mut vt_seen,
+                    &mut vt_lines,
+                );
+                faces.push_str(&format!(" {}/{}/{}", off.v + vi + 1, off.vt + vt + 1, off.vn + vn + 1));
+            } else {
+                faces.push_str(&format!(" {}//{}", off.v + vi + 1, off.vn + vn + 1));
+            }
         }
-        writeln!(out).map_err(|e| e.to_string())?;
+        faces.push('\n');
     }
+    for line in vt_lines.iter().chain(&vn_lines) {
+        writeln!(out, "{line}").map_err(|e| e.to_string())?;
+    }
+    out.extend_from_slice(faces.as_bytes());
+    off.v += mesh.verts.len();
+    off.vt += vt_lines.len();
+    off.vn += vn_lines.len();
+    Ok(())
+}
+
+pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(mesh.verts.len() * 64 + mesh.faces.len() * 40);
+    writeln!(out, "# Exported by sculta-core 0.4").map_err(|e| e.to_string())?;
+    write_obj_part(&mut out, mesh, &mut ObjOffsets::default())?;
     Ok(out)
 }
 
@@ -1792,10 +1861,10 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
     if total_v == 0 || total_f == 0 {
         return Err("scene had no non-empty meshes to export".into());
     }
-    let mut out = Vec::with_capacity(total_v * 32 + total_f * 20 + parts.len() * 24);
+    let mut out = Vec::with_capacity(total_v * 64 + total_f * 40 + parts.len() * 24);
     writeln!(out, "# Exported by sculta-core 0.4 (multi-object scene)")
         .map_err(|e| e.to_string())?;
-    let mut v_offset = 0usize;
+    let mut offsets = ObjOffsets::default();
     for &(name, mesh) in parts {
         if mesh.verts.is_empty() || mesh.faces.is_empty() {
             continue;
@@ -1814,17 +1883,7 @@ pub fn write_scene_obj_bytes(parts: &[(&str, &PolyMesh)]) -> Result<Vec<u8>, Str
             }
         )
         .map_err(|e| e.to_string())?;
-        for v in &mesh.verts {
-            writeln!(out, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z).map_err(|e| e.to_string())?;
-        }
-        for face in &mesh.faces {
-            write!(out, "f").map_err(|e| e.to_string())?;
-            for &vi in &face.verts {
-                write!(out, " {}", v_offset + vi + 1).map_err(|e| e.to_string())?;
-            }
-            writeln!(out).map_err(|e| e.to_string())?;
-        }
-        v_offset += mesh.verts.len();
+        write_obj_part(&mut out, mesh, &mut offsets)?;
     }
     Ok(out)
 }
